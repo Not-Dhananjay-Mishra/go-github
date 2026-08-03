@@ -35,6 +35,34 @@ type openapiFile struct {
 	releaseMinor int
 }
 
+type endpointRequestSchema struct {
+	method    string
+	path      string
+	operation *openapi3.Operation
+	fields    []*schemaFields
+}
+
+type schemaFields struct {
+	Name        string          `yaml:"name"`
+	Types       []string        `yaml:"types,omitempty"`
+	ItemTypes   []string        `yaml:"item_types,omitempty"`
+	Required    bool            `yaml:"required"`
+	Description string          `yaml:"description,omitempty"`
+	Children    []*schemaFields `yaml:"children,omitempty"`
+}
+
+var requestSchemas = map[string]*endpointRequestSchema{}
+
+// populateRequestSchemas copies requestSchemas into opsFile.RequestSchemas so
+// they are persisted alongside the operations in openapi_operations.yaml.
+func populateRequestSchemas(opsFile *operationsFile) {
+	out := make(map[string][]*schemaFields, len(requestSchemas))
+	for k, v := range requestSchemas {
+		out[k] = v.fields
+	}
+	opsFile.RequestSchemas = out
+}
+
 func getOpsFromGithub(ctx context.Context, client *github.Client, gitRef string) ([]*operation, error) {
 	descs, err := getDescriptions(ctx, client, gitRef)
 	if err != nil {
@@ -48,6 +76,18 @@ func getOpsFromGithub(ctx context.Context, client *github.Client, gitRef string)
 				if op.ExternalDocs != nil {
 					docURL = op.ExternalDocs.URL
 				}
+				if op.RequestBody != nil {
+					if media, ok := op.RequestBody.Value.Content["application/json"]; ok {
+						if media.Schema != nil {
+							requestSchemas[method+" "+p] = &endpointRequestSchema{
+								method:    method,
+								path:      p,
+								operation: op,
+								fields:    getSchemaFields(media.Schema.Value),
+							}
+						}
+					}
+				}
 				ops = addOperation(ops, desc.filename, method+" "+p, docURL, op.Deprecated)
 			}
 		}
@@ -55,6 +95,70 @@ func getOpsFromGithub(ctx context.Context, client *github.Client, gitRef string)
 	deprecateOperations(descs, ops)
 	sortOperations(ops)
 	return ops, nil
+}
+
+func getRequestSchema(method, path string) []*schemaFields {
+	if schema, ok := requestSchemas[method+" "+path]; ok {
+		return schema.fields
+	}
+	return nil
+}
+
+func getSchemaFields(schema *openapi3.Schema) []*schemaFields {
+	if schema == nil {
+		return nil
+	}
+	var fields []*schemaFields
+	for _, ref := range schema.AllOf {
+		if ref != nil && ref.Value != nil {
+			fields = append(fields, getSchemaFields(ref.Value)...)
+		}
+	}
+	for _, ref := range schema.OneOf {
+		if ref != nil && ref.Value != nil {
+			fields = append(fields, getSchemaFields(ref.Value)...)
+		}
+	}
+	for _, ref := range schema.AnyOf {
+		if ref != nil && ref.Value != nil {
+			fields = append(fields, getSchemaFields(ref.Value)...)
+		}
+	}
+	required := make(map[string]bool)
+	for _, r := range schema.Required {
+		required[r] = true
+	}
+	for name, ref := range schema.Properties {
+		if ref == nil || ref.Value == nil {
+			continue
+		}
+		prop := ref.Value
+		field := &schemaFields{
+			Name:        name,
+			Required:    required[name],
+			Description: prop.Description,
+		}
+		if prop.Type != nil {
+			field.Types = append(field.Types, (*prop.Type)...)
+		}
+		if slices.Contains(field.Types, "object") {
+			field.Children = getSchemaFields(prop)
+		}
+		if slices.Contains(field.Types, "array") && prop.Items != nil {
+			if prop.Items.Value != nil {
+				if prop.Items.Value.Type != nil {
+					field.ItemTypes = append(field.ItemTypes, (*prop.Items.Value.Type)...)
+				}
+
+				if slices.Contains(field.ItemTypes, "object") {
+					field.Children = getSchemaFields(prop.Items.Value)
+				}
+			}
+		}
+
+		fields = append(fields, field)
+	}
+	return fields
 }
 
 func deprecateOperations(descs []*openapiFile, ops []*operation) {
@@ -207,4 +311,15 @@ func getDescriptions(ctx context.Context, client *github.Client, gitRef string) 
 		return nil, err
 	}
 	return files, nil
+}
+
+// loadRequestSchemas populates the in-memory requestSchemas map from the
+// request_schemas section stored inside openapi_operations.yaml.
+func loadRequestSchemas(opsFile *operationsFile) {
+	requestSchemas = make(map[string]*endpointRequestSchema, len(opsFile.RequestSchemas))
+	for k, fields := range opsFile.RequestSchemas {
+		requestSchemas[k] = &endpointRequestSchema{
+			fields: fields,
+		}
+	}
 }

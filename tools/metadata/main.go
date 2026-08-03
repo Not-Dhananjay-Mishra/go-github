@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,7 +56,8 @@ type rootCmd struct {
 	Format        formatCmd        `kong:"cmd,help=${format_help}"`
 	Unused        unusedCmd        `kong:"cmd,help=${unused_help}"`
 
-	WorkingDir string `kong:"short=C,default=.,help=${working_dir_help}"`
+	WorkingDir   string          `kong:"short=C,default=.,help=${working_dir_help}"`
+	CheckRequest checkRequestCmd `kong:"cmd,name=check-request"`
 
 	// for testing
 	GithubURL string `kong:"hidden,default='https://api.github.com'"`
@@ -114,6 +116,7 @@ func (c *updateOpenAPICmd) Run(root *rootCmd) error {
 		return err
 	}
 	if !c.ValidateGithub {
+		populateRequestSchemas(opsFile)
 		return opsFile.saveFile(filename)
 	}
 	if !operationsEqual(origOps, opsFile.OpenapiOps) {
@@ -180,6 +183,27 @@ func (c *unusedCmd) Run(root *rootCmd, k *kong.Context) error {
 		fmt.Fprintln(k.Stdout, "")
 	}
 	return nil
+}
+
+type checkRequestCmd struct{}
+
+func (c *checkRequestCmd) Run(root *rootCmd) error {
+	_, opsFile, err := root.opsFile()
+	if err != nil {
+		return err
+	}
+
+	loadRequestSchemas(opsFile)
+
+	// This populates methodBodyParameter
+	if err := visitServiceMethods(opsFile, filepath.Join(root.WorkingDir, "github"), false, func(_ string, _ *ast.FuncDecl, _ ast.CommentMap) error {
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Compare here
+	return validateRequestStructs()
 }
 
 func main() {

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -36,6 +37,14 @@ type operation struct {
 	OpenAPIFiles     []string `yaml:"openapi_files,omitempty" json:"openapi_files,omitempty"`
 	Deprecated       bool     `yaml:"deprecated,omitempty" json:"deprecated,omitempty"`
 }
+
+type requestBodyInfo struct {
+	serviceMethod string
+	operationName string
+	structs       *ast.StructType
+}
+
+var methodBodyParameter map[string]*requestBodyInfo
 
 func (o *operation) equal(other *operation) bool {
 	if o.Name != other.Name || o.DocumentationURL != other.DocumentationURL || o.Deprecated != other.Deprecated {
@@ -119,10 +128,11 @@ func parseOpName(id string) (verb, url string) {
 }
 
 type operationsFile struct {
-	ManualOps   []*operation `yaml:"operations,omitempty"`
-	OverrideOps []*operation `yaml:"operation_overrides,omitempty"`
-	GitCommit   string       `yaml:"openapi_commit,omitempty"`
-	OpenapiOps  []*operation `yaml:"openapi_operations,omitempty"`
+	ManualOps      []*operation               `yaml:"operations,omitempty"`
+	OverrideOps    []*operation               `yaml:"operation_overrides,omitempty"`
+	GitCommit      string                     `yaml:"openapi_commit,omitempty"`
+	OpenapiOps     []*operation               `yaml:"openapi_operations,omitempty"`
+	RequestSchemas map[string][]*schemaFields `yaml:"request_schemas,omitempty"`
 
 	mu          sync.Mutex
 	resolvedOps map[string]*operation
@@ -249,7 +259,7 @@ func addOperation(ops []*operation, filename, opName, docURL string, deprecated 
 
 func unusedOps(opsFile *operationsFile, dir string) ([]*operation, error) {
 	var usedOps map[string]bool
-	err := visitServiceMethods(dir, false, func(_ string, fn *ast.FuncDecl, cmap ast.CommentMap) error {
+	err := visitServiceMethods(opsFile, dir, false, func(_ string, fn *ast.FuncDecl, cmap ast.CommentMap) error {
 		ops, err := methodOps(opsFile, cmap, fn)
 		if err != nil {
 			return err
@@ -373,14 +383,14 @@ func updateDocsVisitor(opsFile *operationsFile) nodeVisitor {
 
 // updateDocs updates the code comments in dir with doc urls from metadata.
 func updateDocs(opsFile *operationsFile, dir string) error {
-	return visitServiceMethods(dir, true, updateDocsVisitor(opsFile))
+	return visitServiceMethods(opsFile, dir, true, updateDocsVisitor(opsFile))
 }
 
 type nodeVisitor func(serviceMethod string, fn *ast.FuncDecl, cmap ast.CommentMap) error
 
 // visitServiceMethods runs visit on the ast.Node of every service method in dir. When writeFiles is true it will
 // save any changes back to the original file.
-func visitServiceMethods(dir string, writeFiles bool, visit nodeVisitor) error {
+func visitServiceMethods(opsFile *operationsFile, dir string, writeFiles bool, visit nodeVisitor) error {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -392,12 +402,12 @@ func visitServiceMethods(dir string, writeFiles bool, visit nodeVisitor) error {
 			strings.HasSuffix(filename, "_test.go") {
 			continue
 		}
-		err = errors.Join(err, visitFileMethods(writeFiles, filename, visit))
+		err = errors.Join(err, visitFileMethods(opsFile, writeFiles, filename, visit))
 	}
 	return err
 }
 
-func visitFileMethods(updateFile bool, filename string, visit nodeVisitor) error {
+func visitFileMethods(opsFile *operationsFile, updateFile bool, filename string, visit nodeVisitor) error {
 	content, err := os.ReadFile(filename)
 	if err != nil {
 		return err
@@ -411,21 +421,40 @@ func visitFileMethods(updateFile bool, filename string, visit nodeVisitor) error
 	}
 	cmap := ast.NewCommentMap(fset, fileNode, fileNode.Comments)
 
+	structs := collectStructs(fileNode)
+
+	var inspectErr error
 	ast.Inspect(fileNode, func(n ast.Node) bool {
 		fn, ok := n.(*ast.FuncDecl)
 		if !ok {
 			return true
 		}
+
 		serviceMethod := nodeServiceMethod(fn)
 		if serviceMethod == "" {
 			return true
 		}
+
+		if methodBodyParameter == nil {
+			methodBodyParameter = make(map[string]*requestBodyInfo)
+		}
+
+		ops, _ := methodOps(opsFile, cmap, fn)
+
+		if st := requestBodyStruct(fn, structs); st != nil && len(ops) > 0 {
+			methodBodyParameter[serviceMethod] = &requestBodyInfo{
+				serviceMethod: serviceMethod,
+				operationName: ops[0].Name,
+				structs:       st,
+			}
+		}
+
 		e := visit(serviceMethod, fn, cmap)
-		err = errors.Join(err, e)
+		inspectErr = errors.Join(inspectErr, e)
 		return true
 	})
-	if err != nil {
-		return err
+	if inspectErr != nil {
+		return inspectErr
 	}
 	if !updateFile {
 		return nil
@@ -561,6 +590,145 @@ func nodeServiceMethod(fn *ast.FuncDecl) string {
 	}
 
 	return serviceMethod
+}
+
+func requestBodyParam(fn *ast.FuncDecl, bodyName string) ast.Expr {
+	for _, param := range fn.Type.Params.List {
+		for _, name := range param.Names {
+			if name.Name == bodyName {
+				switch t := param.Type.(type) {
+				case *ast.StarExpr:
+					return t.X
+
+				case *ast.Ident:
+					return t
+
+				case *ast.SelectorExpr:
+					return t.Sel
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func requestBodyStruct(fn *ast.FuncDecl, structs map[string]*ast.StructType) *ast.StructType {
+	body := requestBodyParam(fn, "body")
+	if body == nil {
+		return nil
+	}
+	switch t := body.(type) {
+	case *ast.Ident:
+		return structs[t.Name]
+
+	case *ast.SelectorExpr:
+		return structs[t.Sel.Name]
+	}
+	return nil
+}
+
+func collectStructs(file *ast.File) map[string]*ast.StructType {
+	structs := make(map[string]*ast.StructType)
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts := spec.(*ast.TypeSpec)
+
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok {
+				continue
+			}
+
+			structs[ts.Name.Name] = st
+		}
+	}
+	return structs
+}
+
+func validateRequestStructs() error {
+	totalScanned := 0
+	ambiguity := 0
+	skipped := 0
+
+	for serviceMethod, body := range methodBodyParameter {
+		method, path := parseOpName(body.operationName)
+		totalScanned++
+		schema := getRequestSchema(method, path)
+		if schema == nil {
+			continue
+		}
+
+		schemaMap := make(map[string]*schemaFields)
+		for _, f := range schema {
+			schemaMap[f.Name] = f
+		}
+
+		goFields := make(map[string]*ast.Field)
+		for _, field := range body.structs.Fields.List {
+			if len(field.Names) == 0 {
+				continue
+			}
+
+			jsonName := field.Names[0].Name
+			hasOmitEmpty := false
+
+			if field.Tag != nil {
+				tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
+				jsonTag := tag.Get("json")
+
+				if jsonTag != "" {
+					parts := strings.Split(jsonTag, ",")
+
+					if parts[0] != "" {
+						jsonName = parts[0]
+					}
+
+					for _, opt := range parts[1:] {
+						if opt == "omitempty" {
+							hasOmitEmpty = true
+						}
+					}
+				}
+			}
+
+			goFields[jsonName] = field
+
+			schemaField, ok := schemaMap[jsonName]
+			if !ok {
+				ambiguity++
+				fmt.Printf("%v: extra field %v\n", serviceMethod, jsonName)
+				continue
+			}
+
+			if !schemaField.Required && !hasOmitEmpty {
+				ambiguity++
+				fmt.Printf("%v: optional field %v should have omitempty\n",
+					serviceMethod, jsonName)
+			}
+
+			if schemaField.Required && hasOmitEmpty {
+				ambiguity++
+				fmt.Printf("%v: required field %v should not have omitempty\n",
+					serviceMethod, jsonName)
+			}
+		}
+
+		for name := range schemaMap {
+			if _, ok := goFields[name]; !ok {
+				ambiguity++
+				fmt.Printf("%v: missing field %v\n", serviceMethod, name)
+			}
+		}
+	}
+	fmt.Printf("Total scanned: %v, Skipped: %v\n", totalScanned, skipped)
+	if ambiguity > 0 {
+		return fmt.Errorf("found %v ambiguities", ambiguity)
+	}
+	return nil
 }
 
 // skipServiceMethod lists helper methods that download from URLs returned by
