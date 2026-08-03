@@ -25,7 +25,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -210,7 +209,7 @@ func (m *operationsFile) saveFile(filename string) (errOut error) {
 	}
 
 	// order of top-level keys
-	topKeys := []struct{
+	topKeys := []struct {
 		key string
 		val any
 	}{
@@ -238,7 +237,7 @@ func (m *operationsFile) saveFile(filename string) (errOut error) {
 		for kk := range m.RequestSchemas {
 			keys = append(keys, kk)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, kk := range keys {
 			keyNode := &yaml.Node{Kind: yaml.ScalarNode, Value: kk}
 			valNode, err := marshalNode(m.RequestSchemas[kk])
