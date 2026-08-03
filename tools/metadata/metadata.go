@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 
@@ -172,6 +173,7 @@ func (m *operationsFile) saveFile(filename string) (errOut error) {
 	sortOperations(m.ManualOps)
 	sortOperations(m.OverrideOps)
 	sortOperations(m.OpenapiOps)
+	// Create file
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
@@ -182,6 +184,72 @@ func (m *operationsFile) saveFile(filename string) (errOut error) {
 			errOut = e
 		}
 	}()
+
+	// Build a YAML node with deterministic mapping order.
+	// We emit keys in the explicit order we want to keep stable across runs.
+	doc := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+	}
+
+	// helper to marshal a value into a yaml.Node
+	marshalNode := func(v any) (*yaml.Node, error) {
+		b, err := yaml.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var n yaml.Node
+		if err := yaml.Unmarshal(b, &n); err != nil {
+			return nil, err
+		}
+		// Unmarshal puts the value as a DocumentNode with one child.
+		if len(n.Content) > 0 {
+			return n.Content[0], nil
+		}
+		return &n, nil
+	}
+
+	// order of top-level keys
+	topKeys := []struct{
+		key string
+		val any
+	}{
+		{"operations", m.ManualOps},
+		{"operation_overrides", m.OverrideOps},
+		{"openapi_commit", m.GitCommit},
+		{"openapi_operations", m.OpenapiOps},
+	}
+
+	// append top-level fields in order
+	for _, tk := range topKeys {
+		k := &yaml.Node{Kind: yaml.ScalarNode, Value: tk.key}
+		v, err := marshalNode(tk.val)
+		if err != nil {
+			return err
+		}
+		doc.Content = append(doc.Content, k, v)
+	}
+
+	// request_schemas: emit mapping with sorted keys for deterministic output
+	k := &yaml.Node{Kind: yaml.ScalarNode, Value: "request_schemas"}
+	rsNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	if m.RequestSchemas != nil {
+		var keys []string
+		for kk := range m.RequestSchemas {
+			keys = append(keys, kk)
+		}
+		sort.Strings(keys)
+		for _, kk := range keys {
+			keyNode := &yaml.Node{Kind: yaml.ScalarNode, Value: kk}
+			valNode, err := marshalNode(m.RequestSchemas[kk])
+			if err != nil {
+				return err
+			}
+			rsNode.Content = append(rsNode.Content, keyNode, valNode)
+		}
+	}
+	doc.Content = append(doc.Content, k, rsNode)
+
 	enc := yaml.NewEncoder(f)
 	enc.SetIndent(2)
 	defer func() {
@@ -190,7 +258,8 @@ func (m *operationsFile) saveFile(filename string) (errOut error) {
 			errOut = e
 		}
 	}()
-	return enc.Encode(m)
+	// Encode the document node
+	return enc.Encode(doc)
 }
 
 func (m *operationsFile) updateFromGithub(ctx context.Context, client *github.Client, ref string) error {
