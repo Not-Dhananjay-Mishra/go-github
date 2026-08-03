@@ -1,0 +1,30 @@
+openapi_operations:
+  - name: POST /a/{a_id}
+    documentation_url: https://docs.github.com/rest/a/a#create-a
+  - name: POST /b/{b_id}
+    documentation_url: https://docs.github.com/rest/b/b#create-b
+  - name: POST /c/{c_id}
+    documentation_url: https://docs.github.com/rest/c/c#create-c
+  - name: POST /d/{d_id}
+    documentation_url: https://docs.github.com/rest/d/d#create-d
+request_schemas:
+  POST /a/{a_id}:
+    - name: name
+      types:
+        - string
+      required: true
+  POST /b/{b_id}:
+    - name: title
+      types:
+        - string
+      required: false
+  POST /c/{c_id}:
+    - name: label
+      types:
+        - string
+      required: true
+  POST /d/{d_id}:
+    - name: body
+      types:
+        - string
+      required: false

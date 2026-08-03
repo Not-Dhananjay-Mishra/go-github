@@ -51,19 +51,21 @@ type schemaFields struct {
 	Children    []*schemaFields `yaml:"children,omitempty"`
 }
 
-var requestSchemas = map[string]*endpointRequestSchema{}
+// requestSchemas is stored per-operationsFile in runtime field
 
 // populateRequestSchemas copies requestSchemas into opsFile.RequestSchemas so
 // they are persisted alongside the operations in openapi_operations.yaml.
 func populateRequestSchemas(opsFile *operationsFile) {
-	out := make(map[string][]*schemaFields, len(requestSchemas))
-	for k, v := range requestSchemas {
+	opsFile.mu.Lock()
+	out := make(map[string][]*schemaFields, len(opsFile.requestSchemas))
+	for k, v := range opsFile.requestSchemas {
 		out[k] = v.fields
 	}
+	opsFile.mu.Unlock()
 	opsFile.RequestSchemas = out
 }
 
-func getOpsFromGithub(ctx context.Context, client *github.Client, gitRef string) ([]*operation, error) {
+func getOpsFromGithub(ctx context.Context, opsFile *operationsFile, client *github.Client, gitRef string) ([]*operation, error) {
 	descs, err := getDescriptions(ctx, client, gitRef)
 	if err != nil {
 		return nil, err
@@ -79,12 +81,17 @@ func getOpsFromGithub(ctx context.Context, client *github.Client, gitRef string)
 				if op.RequestBody != nil {
 					if media, ok := op.RequestBody.Value.Content["application/json"]; ok {
 						if media.Schema != nil {
-							requestSchemas[method+" "+p] = &endpointRequestSchema{
+							opsFile.mu.Lock()
+							if opsFile.requestSchemas == nil {
+								opsFile.requestSchemas = make(map[string]*endpointRequestSchema)
+							}
+							opsFile.requestSchemas[method+" "+p] = &endpointRequestSchema{
 								method:    method,
 								path:      p,
 								operation: op,
 								fields:    getSchemaFields(media.Schema.Value),
 							}
+							opsFile.mu.Unlock()
 						}
 					}
 				}
@@ -97,9 +104,16 @@ func getOpsFromGithub(ctx context.Context, client *github.Client, gitRef string)
 	return ops, nil
 }
 
-func getRequestSchema(method, path string) []*schemaFields {
-	if schema, ok := requestSchemas[method+" "+path]; ok {
-		return schema.fields
+func getRequestSchema(opsFile *operationsFile, method, path string) []*schemaFields {
+	opsFile.mu.Lock()
+	defer opsFile.mu.Unlock()
+	if opsFile.requestSchemas == nil {
+		return nil
+	}
+	if schema, ok := opsFile.requestSchemas[method+" "+path]; ok {
+		out := make([]*schemaFields, len(schema.fields))
+		copy(out, schema.fields)
+		return out
 	}
 	return nil
 }
@@ -316,10 +330,12 @@ func getDescriptions(ctx context.Context, client *github.Client, gitRef string) 
 // loadRequestSchemas populates the in-memory requestSchemas map from the
 // request_schemas section stored inside openapi_operations.yaml.
 func loadRequestSchemas(opsFile *operationsFile) {
-	requestSchemas = make(map[string]*endpointRequestSchema, len(opsFile.RequestSchemas))
+	opsFile.mu.Lock()
+	opsFile.requestSchemas = make(map[string]*endpointRequestSchema, len(opsFile.RequestSchemas))
 	for k, fields := range opsFile.RequestSchemas {
-		requestSchemas[k] = &endpointRequestSchema{
+		opsFile.requestSchemas[k] = &endpointRequestSchema{
 			fields: fields,
 		}
 	}
+	opsFile.mu.Unlock()
 }

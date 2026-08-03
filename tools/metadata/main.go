@@ -187,7 +187,7 @@ func (c *unusedCmd) Run(root *rootCmd, k *kong.Context) error {
 
 type checkRequestCmd struct{}
 
-func (c *checkRequestCmd) Run(root *rootCmd) error {
+func (c *checkRequestCmd) Run(root *rootCmd, k *kong.Context) error {
 	_, opsFile, err := root.opsFile()
 	if err != nil {
 		return err
@@ -203,7 +203,7 @@ func (c *checkRequestCmd) Run(root *rootCmd) error {
 	}
 
 	// Compare here
-	return validateRequestStructs()
+	return validateRequestStructs(opsFile, k.Stdout)
 }
 
 func main() {

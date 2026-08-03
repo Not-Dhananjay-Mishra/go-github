@@ -67,6 +67,42 @@ GET /undocumented/{undocumented_id}
 `, "")
 }
 
+func TestCheckSchema(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+		res := runTest(t, "testdata/check-schema/valid", "check-request")
+		res.assertNoErr()
+		assertContains(t, res.stdOut.String(), "Total scanned: 1, Skipped: 0")
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		t.Parallel()
+		res := runTest(t, "testdata/check-schema/invalid", "check-request")
+		res.assertErr("found 4 ambiguities")
+
+		stdout := res.stdOut.String()
+		wantLines := []string{
+			"AService.Create: extra field extra",
+			"BService.Create: missing field title",
+			"CService.Create: required field label should not have omitempty",
+			"DService.Create: optional field body should have omitempty",
+		}
+		for _, want := range wantLines {
+			assertContains(t, stdout, want)
+		}
+		assertContains(t, stdout, "Total scanned: 4, Skipped: 0")
+	})
+}
+
+func assertContains(t *testing.T, got, want string) {
+	t.Helper()
+	if !strings.Contains(got, want) {
+		t.Errorf("output does not contain %q\ngot:\n%v", want, got)
+	}
+}
+
 //nolint:paralleltest // cannot use t.Parallel() when helper calls t.Setenv
 func TestUpdateOpenAPI(t *testing.T) {
 	testServer := newTestServer(t, "main", map[string]any{

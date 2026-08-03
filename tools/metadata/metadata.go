@@ -16,6 +16,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"io"
 	"maps"
 	"net/url"
 	"os"
@@ -43,8 +44,6 @@ type requestBodyInfo struct {
 	operationName string
 	structs       *ast.StructType
 }
-
-var methodBodyParameter map[string]*requestBodyInfo
 
 func (o *operation) equal(other *operation) bool {
 	if o.Name != other.Name || o.DocumentationURL != other.DocumentationURL || o.Deprecated != other.Deprecated {
@@ -134,8 +133,11 @@ type operationsFile struct {
 	OpenapiOps     []*operation               `yaml:"openapi_operations,omitempty"`
 	RequestSchemas map[string][]*schemaFields `yaml:"request_schemas,omitempty"`
 
-	mu          sync.Mutex
-	resolvedOps map[string]*operation
+	// runtime-only fields protected by mu
+	mu                  sync.Mutex
+	resolvedOps         map[string]*operation
+	requestSchemas      map[string]*endpointRequestSchema
+	methodBodyParameter map[string]*requestBodyInfo
 }
 
 func (m *operationsFile) resolve() {
@@ -199,7 +201,7 @@ func (m *operationsFile) updateFromGithub(ctx context.Context, client *github.Cl
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("unexpected status code: %v", resp.Status)
 	}
-	ops, err := getOpsFromGithub(ctx, client, ref)
+	ops, err := getOpsFromGithub(ctx, m, client, ref)
 	if err != nil {
 		return err
 	}
@@ -435,18 +437,19 @@ func visitFileMethods(opsFile *operationsFile, updateFile bool, filename string,
 			return true
 		}
 
-		if methodBodyParameter == nil {
-			methodBodyParameter = make(map[string]*requestBodyInfo)
-		}
-
 		ops, _ := methodOps(opsFile, cmap, fn)
 
 		if st := requestBodyStruct(fn, structs); st != nil && len(ops) > 0 {
-			methodBodyParameter[serviceMethod] = &requestBodyInfo{
+			opsFile.mu.Lock()
+			if opsFile.methodBodyParameter == nil {
+				opsFile.methodBodyParameter = make(map[string]*requestBodyInfo)
+			}
+			opsFile.methodBodyParameter[serviceMethod] = &requestBodyInfo{
 				serviceMethod: serviceMethod,
 				operationName: ops[0].Name,
 				structs:       st,
 			}
+			opsFile.mu.Unlock()
 		}
 
 		e := visit(serviceMethod, fn, cmap)
@@ -649,15 +652,20 @@ func collectStructs(file *ast.File) map[string]*ast.StructType {
 	return structs
 }
 
-func validateRequestStructs() error {
+func validateRequestStructs(opsFile *operationsFile, w io.Writer) error {
 	totalScanned := 0
 	ambiguity := 0
 	skipped := 0
+	// Copy methodBodyParameter under opsFile.mu to avoid concurrent map access.
+	opsFile.mu.Lock()
+	mb := make(map[string]*requestBodyInfo, len(opsFile.methodBodyParameter))
+	maps.Copy(mb, opsFile.methodBodyParameter)
+	opsFile.mu.Unlock()
 
-	for serviceMethod, body := range methodBodyParameter {
+	for serviceMethod, body := range mb {
 		method, path := parseOpName(body.operationName)
 		totalScanned++
-		schema := getRequestSchema(method, path)
+		schema := getRequestSchema(opsFile, method, path)
 		if schema == nil {
 			continue
 		}
@@ -700,19 +708,19 @@ func validateRequestStructs() error {
 			schemaField, ok := schemaMap[jsonName]
 			if !ok {
 				ambiguity++
-				fmt.Printf("%v: extra field %v\n", serviceMethod, jsonName)
+				fmt.Fprintf(w, "%v: extra field %v\n", serviceMethod, jsonName)
 				continue
 			}
 
 			if !schemaField.Required && !hasOmitEmpty {
 				ambiguity++
-				fmt.Printf("%v: optional field %v should have omitempty\n",
+				fmt.Fprintf(w, "%v: optional field %v should have omitempty\n",
 					serviceMethod, jsonName)
 			}
 
 			if schemaField.Required && hasOmitEmpty {
 				ambiguity++
-				fmt.Printf("%v: required field %v should not have omitempty\n",
+				fmt.Fprintf(w, "%v: required field %v should not have omitempty\n",
 					serviceMethod, jsonName)
 			}
 		}
@@ -720,11 +728,11 @@ func validateRequestStructs() error {
 		for name := range schemaMap {
 			if _, ok := goFields[name]; !ok {
 				ambiguity++
-				fmt.Printf("%v: missing field %v\n", serviceMethod, name)
+				fmt.Fprintf(w, "%v: missing field %v\n", serviceMethod, name)
 			}
 		}
 	}
-	fmt.Printf("Total scanned: %v, Skipped: %v\n", totalScanned, skipped)
+	fmt.Fprintf(w, "Total scanned: %v, Skipped: %v\n", totalScanned, skipped)
 	if ambiguity > 0 {
 		return fmt.Errorf("found %v ambiguities", ambiguity)
 	}

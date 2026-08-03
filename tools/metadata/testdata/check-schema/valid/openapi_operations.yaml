@@ -1,0 +1,13 @@
+openapi_operations:
+  - name: POST /a/{a_id}
+    documentation_url: https://docs.github.com/rest/a/a#create-a
+request_schemas:
+  POST /a/{a_id}:
+    - name: name
+      types:
+        - string
+      required: true
+    - name: description
+      types:
+        - string
+      required: false
